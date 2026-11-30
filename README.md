@@ -1,94 +1,144 @@
-# Opus Codec for Asterisk
+# Opus Codec for Asterisk (open source, libopus)
 
-Opus is the default audio codec in WebRTC. WebRTC is available in Asterisk via SIP over WebSockets (WSS). Nevertheless, Opus can be used for other transports (UDP, TCP, TLS) as well. Opus supersedes previous codecs like CELT and SiLK. Furthermore in favor of Opus, other open-source audio codecs are no longer developed, like Speex, iSAC, iLBC, and Siren. If you use your Asterisk as a back-to-back user agent (B2BUA) and you transcode between various audio codecs, one should enable Opus for future compatibility.
+> **This is a fork of [traud/asterisk-opus](https://github.com/traud/asterisk-opus), ported to Asterisk 24
+> and libopus 1.5/1.6** (branch `asterisk-24`). It replaces the closed binary `codec_opus` of
+> Sangoma/Digium, which contains libopus 1.2.1 (2017), does not conceal lost packets without a jitter
+> buffer and sends usage statistics to stats.asterisk.org. Tested with Asterisk 24.0.0 and libopus 1.6.1
+> (static, with DRED, deep PLC and OSCE) as well as Debian 13's libopus 1.5.2.
 
-Since Asterisk 13.12 (and Asterisk 14.0.1), Opus is not only supported for pass-through but can be transcoded as well. This allows you to translate to/from other audio codecs like those for landline telephones (ISDN: G.711; DECT: G.726-32; and HD: G.722) or mobile phones (GSM, AMR, AMR-WB, 3GPP EVS). This can be achieved by
+Asterisk itself supports Opus pass-through and negotiates its SDP parameters (`res_format_attr_opus`,
+part of Asterisk). This module adds transcoding (`codec_opus_open_source`).
 
-A. enabling `codec_opus` via `make menuselect`, or
+## Features
 
-B. downloading the module from [Digium Downloads](http://www.digium.com/products/asterisk/downloads) » Add-on Voice Codecs, or
+* **Asterisk 24.** Format attributes are read through `ast_format_attribute_get()` of Asterisk's
+  `res_format_attr_opus`. The original copied a private struct of that module whose layout no longer
+  matches (it read the wrong fields). The format modules (Ogg Opus, VP8), the attribute module and
+  `opus.h` of the original are gone: Asterisk has its own.
+* **`codecs.conf`** with the options of the binary module, so an existing `[opus]` section keeps
+  working, plus the options of this module (see below). `module reload codec_opus_open_source.so`
+  re-reads it for new calls.
+* **Our SDP.** The options go into the cached format `opus`, so Asterisk advertises them
+  (`useinbandfec=1`, `usedtx=1`, `maxplaybackrate`, `maxaveragebitrate` for a fixed `bitrate`), like the
+  binary module. The module loads before `res_pjsip` for that. Endpoints keep the format they were
+  created with: after reloading this module, they get the new attributes only with a restart or a
+  `pjsip reload` of a changed `pjsip.conf`. Asterisk's negotiation then enables FEC only if both sides
+  want it, DTX and CBR if one side asks for it, and takes the lower `maxplaybackrate`/`maxaveragebitrate`.
+* **Encoder:** always mono (Asterisk's signed linear is mono; with `stereo=1` the original created a
+  two-channel encoder and fed it mono samples). Bandwidth limited by the input rate, `max_bandwidth`,
+  `max_playback_rate` and the peer's `maxplaybackrate`; bitrate by `bitrate` and the peer's
+  `maxaveragebitrate`. DTX packets (1-2 bytes) are not sent.
+* **Adaptive FEC (`adaptive_fec`):** a thread looks at the channels whose write path ends in an Opus
+  encoder every 2 s and sets the encoder's expected packet loss from the loss the peer reports in its
+  RTCP receiver reports (10 s windows, smoothed), at least `packet_loss`, at most 50 %. libopus then
+  spends more or less on FEC, and on DRED when `dred_duration` is set (DRED needs about 20 % loss and
+  a high enough bitrate, otherwise libopus sends none).
+* **ptime:** the same thread sets the encoder's frame size (10, 20, 40 or 60 ms) from the peer's
+  `a=ptime` (pjsip applies it only with `use_ptime=yes` on the endpoint) or the endpoint's framing; the
+  first up to 2 s of a call are 20 ms.
+* **Loss detection in the decoder,** from the RTP sequence number and timestamp (the same logic as
+  [asterisk-plc](https://github.com/gongsearch/asterisk-plc)); the original needed an experimental
+  patch of `main/translate.c` for this. For the frames lost before a packet, in the order of libopus'
+  `opus_demo`:
+  * the frame right before the packet from its in-band FEC (LBRR);
+  * older ones from its **Deep REDundancy (DRED)** (libopus 1.5+ built with `--enable-dred`; the sender
+    must send DRED);
+  * the rest concealed: with `decoder_complexity` >= 5 the neural *deep PLC* (>= 6/7 also enhance the
+    decoded speech with LACE/NoLACE), if libopus was built with it;
+  * gaps longer than `max_conceal_ms` are an outage and not filled; duplicates and late packets are
+    dropped.
+* **Behind a jitter buffer (`jb_lookahead`):** a jitter buffer reports a lost packet as an interpolated
+  frame when the slot is due - before the next packet with the FEC for it has been passed on. With the
+  first interpolated frame the decoder therefore switches to one frame look-ahead: it holds one packet
+  back, and an interpolated slot is recovered from the FEC of the next packet instead of concealed
+  (20 ms more delay, once per call). Interpolated frames of `JITTERBUFFER()` are concealed otherwise
+  (`native_plc`); after a DTX packet that gives Opus comfort noise. A timestamp jump *without* a
+  sequence gap (DTX) is not filled when the next packet arrives, because that audio would be late;
+  pauses are filled only with a jitter buffer (e.g. `res_codec_align` sets one when it keeps
+  transcoding).
+* **Bandwidth extension (`bwe`):** libopus 1.6 extends wideband speech to fullband - only for decoders
+  to 48 kHz (not for G.722/G.711 legs).
+* `opus show`: libopus version, configuration and counters (lost frames from FEC/DRED/concealed,
+  interpolated frames, dropped packets, loss adaptations).
 
-C. downloading the module [directly](http://downloads.digium.com/pub/telephony/codec_opus/).
+## Measurements
 
-That way, you get a binary module, which is closed software. Here, this repository offers Open Source Software. In contrast to a binary module, Open Source Software allows you to double-check the existing code, contribute and/or add your own features.
+Opus caller (32 kbit/s, wideband, FEC for 10 % loss) -> Asterisk -> G.722 callee, 12 s of speech; SNR
+against the lossless call:
 
-This repository is for Asterisk 13 and newer. If you still use Asterisk 11, please, [continue there…](https://github.com/meetecho/asterisk-opus) however, that variant does not offer negotiation of SDP parameters (fmtp). If you need that, please, upgrade to Asterisk 13.7 or newer.
+| | binary `codec_opus` | this module |
+|---|---|---|
+| every 10th packet lost, no jitter buffer | lost packets missing (-120 ms) | filled; lost slots 36.7 dB (FEC) |
+| every 4th packet lost, no jitter buffer | lost packets missing (-380 ms) | filled; lost slots 27.2 dB |
+| every 10th lost, fixed jitter buffer 60 ms | - | lost slots 28.8 dB with look-ahead (13.0 dB without) |
+| every 4th lost, fixed jitter buffer 60 ms | - | per second 18.2 dB with look-ahead (5.6 dB without) |
+| DTX (2 s pauses), jitter buffer | - | stream continuous, comfort noise |
+
+Bursts of 3 lost packets every 10 (48 kbit/s, FEC + DRED for 20 % loss): with DRED the log-spectral
+distance per second falls from 6.16 to 5.88 dB; DRED resynthesises speech, so the waveform SNR does not
+show it.
 
 ## Installing
-At least Asterisk 13.7 is required. These changes were last tested with Asterisk 13.17, 14.6, and 15.0. If you use a newer version and transcoding fails, please, [report](https://help.github.com/articles/creating-an-issue/)!
 
-	cd /usr/src/
-	wget downloads.asterisk.org/pub/telephony/asterisk/asterisk-13-current.tar.gz
-	tar zxf ./asterisk*
-	cd ./asterisk*
-	sudo apt-get --assume-yes install build-essential autoconf libssl-dev libncurses-dev libnewt-dev libxml2-dev libsqlite3-dev uuid-dev libjansson-dev libblocksruntime-dev xmlstarlet
+Needs libopus 1.5 or newer for DRED and deep PLC (`libopus-dev`; older versions work without them).
+For libopus 1.6 on a distribution that has 1.5 (Debian 13), build it statically into the module:
 
-Install libraries:
+	wget https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz   # check SHA256SUMS.txt
+	tar xzf opus-1.6.1.tar.gz && cd opus-1.6.1
+	./configure --prefix=/opt/opus-1.6.1 --disable-shared --with-pic --enable-dred --enable-deep-plc \
+		--enable-osce --disable-doc --disable-extra-programs
+	make && sudo make install
 
-To support transcoding, you’ll need to install an Opus library, for example in Debian/Ubuntu:
+In the Asterisk source tree:
 
-	sudo apt-get --assume-yes install libopusfile-dev
-
-Apply all changes:
-
-	wget github.com/traud/asterisk-opus/archive/asterisk-13.7.tar.gz
-	tar zxf ./master.tar.gz
-	rm ./master.tar.gz
-	cp --verbose ./asterisk-opus*/include/asterisk/* ./include/asterisk
-	cp --verbose ./asterisk-opus*/codecs/* ./codecs
-	cp --verbose ./asterisk-opus*/res/* ./res
-
-(Optionally) apply the patch for File Formats (untested):
-
-Two format modules are added which allow you to play VP8 and Ogg Opus files without transcoding.
-
-	cp --verbose ./asterisk-opus*/formats/* ./formats
-	patch -p1 <./asterisk-opus*/asterisk.patch
-
-(Optionally) apply the patch for Native PLC (experimental):
-
-Out of the box, Asterisk does not detect lost (or late) RTP packets. Such a detection is required to conceal lost packets (PLC). PLC improves situations like Wi-Fi Roaming or mobile-phone handovers. This patch detects lost/late packets but is experimental. If your scenario requires PLC and you find an issue with this patch, please, continue with [ASTERISK-25629…](http://issues.asterisk.org/jira/browse/ASTERISK-25629)
-
-	patch -p1 <./asterisk-opus*/enable_native_plc.patch
-
-Run the bootstrap script to re-generate configure:
-
-	./bootstrap.sh
-
-Configure your patched Asterisk:
-
-	./configure
-
-Enable slin16 in menuselect for transcoding, for example via:
-
+	cp ./asterisk-opus/codecs/codec_opus_open_source.c ./asterisk-opus/codecs/ex_opus.h ./codecs/
+	./bootstrap.sh && ./configure
+	# only with the static libopus: (the symbols stay inside the module)
+	sed -i 's|^OPUS_INCLUDE=.*|OPUS_INCLUDE=-I/opt/opus-1.6.1/include|; s|^OPUS_LIB=.*|OPUS_LIB=/opt/opus-1.6.1/lib/libopus.a -lm -Wl,--exclude-libs,ALL|' makeopts
 	make menuselect.makeopts
-	./menuselect/menuselect --enable-category MENUSELECT_CORE_SOUNDS
+	./menuselect/menuselect --enable codec_opus_open_source menuselect.makeopts
+	make && sudo make install
 
-Compile and install:
+Do not load the binary `codec_opus` at the same time (`noload => codec_opus.so`).
 
-	make
-	sudo make install
+Example `codecs.conf`:
 
-Alternatively, you can use the Makefile of this repository to create just the shared libraries of the modules. That way, you do not have to (re-) make your whole Asterisk. 
+	[opus]
+	type=opus
+	packet_loss=10        ; expected loss in percent (minimum with adaptive_fec)
+	complexity=10
+	max_bandwidth=full
+	signal=voice
+	application=voip
+	max_playback_rate=48000
+	cbr=no
+	fec=yes               ; advertise useinbandfec=1 and send FEC (if the peer wants it too)
+	dtx=yes               ; advertise usedtx=1
+	; options of this module (defaults):
+	adaptive_fec=yes      ; packet_loss from the peer's RTCP reports, ptime from a=ptime
+	dred_duration=0       ; encoder DRED in 10 ms frames (0-100), e.g. 10; only for peers that decode DRED
+	dred=yes              ; decoder: recover lost frames from the DRED of the next packet
+	decoder_complexity=10 ; libopus 1.5+: deep PLC (>= 5), LACE (6), NoLACE (7+)
+	jb_lookahead=yes      ; behind a jitter buffer: one frame look-ahead for FEC/DRED
+	max_conceal_ms=100    ; longest gap filled when the next packet arrives (0-1000)
+	bwe=yes               ; decoders to 48 kHz: bandwidth extension (libopus 1.6)
 
-## Testing
-Opus is the default audio codec in WebRTC. Therefore, you can use Mozilla Firefox or Google Chrome via SIP over WebSockets in Asterisk. However, many traditional apps (SIP over UDP) added Opus as well. Simply add `allow=opus` in your configuration file `sip.conf` and the SIP channel driver `chan_sip` is able to negotiate Opus via SDP.
+## Tests
 
-However, when you use a traditional VoIP app, please, double-check with your app vendor, whether [RFC 7587](http://tools.ietf.org/html/rfc7587) is known and supported. Many Opus enabled apps still use outdated SDP parameters (fmtp) and have not updated to the latest version of this RFC from June 2015. Furthermore, there are still apps which do not handle a `rtpmap` with `/2` at the end, because those apps do not know that Opus advertises two channels in SDP always. Some apps do not increment the RTP timestamps correctly. Finally, I am aware of just a few apps which allow you to tailor Opus for your bandwidth needs. Or stated differently: Many apps use fullband all the time. This increases the bitrate unnecessarily, if the attached microphone, earpiece, or loudspeaker do not support that frequency range. Tests revealed that Asterisk might not even force a lower bandwidth because many apps do not honor the send SDP parameters. Consequently with such an app, users tend to go for older audio codecs because they experience no benefit.
-
-The app [Acrobits Softphone](http://itunes.apple.com/app/id314192799?mt=8) for Apple iOS lets you tailor the bandwidth and therefore recommended for your initial tests. Because the current app situation is like that, do not forget to allow legacy audio codecs even [SiLK 12 kHz](https://github.com/traud/asterisk-silk) and [iLBC 20](https://github.com/traud/asterisk-silk). If you are interested not in music but just in voice, you might even consider to prefer older wideband audio-codecs like G.722 (landline telephones) and [AMR-WB](https://github.com/traud/asterisk-amr) (mobile-operator gateway).
-
-## What is missing
-* `codecs.conf`: Instead, you have to change the file `include/asterisk/opus.h` and re-make Asterisk. The binary module from Digium supports the configuration file `codecs.conf`.
-* Forward Error Correction (FEC) based on the actual packet loss reported by the remote party via RTCP, called Adaptive FEC. FreeSWITCH offers Opus with FEC.
-* Packetization Time `ptime` of the channel driver is unknown to the Opus encoder. Therefore, Asterisk is going to create 20 ms despite the negotiated amount of frames. A high ptime is useful only for low bitrates.
-
-This transcoding module works for me and contains everything I need. If you cannot code yourself, however, you need one of these or even another feature, please, [report](https://help.github.com/articles/creating-an-issue/).
-
+* `tests/opus_pkts.c` encodes 48 kHz PCM into the packet files of
+  [asterisk-amr](https://github.com/gongsearch/asterisk-amr)'s `tests/sip_amr_test.py` (variants `opus`,
+  `opusdtx`), with FEC, DTX and DRED. Build it against a libopus with DRED (the one of the module).
+* `tests/opus_ana.py` compares recordings of test calls Opus caller -> Asterisk -> G.722 callee with
+  packet loss (`sip_amr_test.py`: drop every n-th packet, `AMR_TEST_BURST` for bursts): length, SNR,
+  SNR in the lost slots, per second locally aligned SNR and log-spectral distance.
+* `tests/opus_toc.py` shows the packet durations of a recording (`AMR_TEST_RX`), e.g. for ptime.
+* `sip_amr_test.py` also sends RTCP receiver reports with a claimed loss (`AMR_TEST_RR_LOSS`) for
+  `adaptive_fec`, and offers another `a=ptime` (`AMR_TEST_SDP_PTIME`).
 
 ## Thanks go to
-* [Opus team](http://www.opus-codec.org/contact/),
-* Ron Lee packaging the libraries for Debian/Ubuntu,
-* [Lorenzo Miniero](https://github.com/meetecho/asterisk-opus) created the original code for Asterisk 11,
-* [Tzafrir Cohen](http://issues.asterisk.org/jira/browse/ASTERISK-21981) drove the pass-through support for Asterisk 13,
-* [Sean Bright](https://github.com/seanbright/asterisk-opus) ported the transcoding code over to Asterisk 13, added many changes directly into Asterisk 13, and maintained the port until Asterisk 13.11.
+
+* [Opus team](https://opus-codec.org/contact/),
+* [Lorenzo Miniero](https://github.com/meetecho/asterisk-opus) created the original code for Asterisk 11,
+* [Tzafrir Cohen](https://issues.asterisk.org/jira/browse/ASTERISK-21981) drove the pass-through support for Asterisk 13,
+* [Sean Bright](https://github.com/seanbright/asterisk-opus) ported the transcoding code over to Asterisk 13,
+* [Alexander Traud](https://github.com/traud/asterisk-opus) maintained it for Asterisk 13 to 15.
