@@ -1,13 +1,28 @@
-# Opus Codec for Asterisk (open source, libopus)
+# Opus for Asterisk 24 (open source, libopus 1.6)
 
-> **This is a fork of [traud/asterisk-opus](https://github.com/traud/asterisk-opus), ported to Asterisk 24
-> and libopus 1.5/1.6** (branch `asterisk-24`). It replaces the closed binary `codec_opus` of
-> Sangoma/Digium, which contains libopus 1.2.1 (2017), does not conceal lost packets without a jitter
-> buffer and sends usage statistics to stats.asterisk.org. Tested with Asterisk 24.0.0 and libopus 1.6.1
-> (static, with DRED, deep PLC and OSCE) as well as Debian 13's libopus 1.5.2.
+**Open-source Opus transcoding for Asterisk 24 with libopus 1.5/1.6 – a replacement for the closed binary
+`codec_opus`: loss recovery from in-band FEC and Deep REDundancy (DRED), neural packet loss concealment, FEC adapted
+to the loss the peer reports via RTCP, comfort noise in DTX pauses and `codecs.conf` compatible with the binary
+module.**
 
-Asterisk itself supports Opus pass-through and negotiates its SDP parameters (`res_format_attr_opus`,
-part of Asterisk). This module adds transcoding (`codec_opus_open_source`).
+> This repository (branch `asterisk-24`) is based on the work of **Alexander Traud**,
+> [traud/asterisk-opus](https://github.com/traud/asterisk-opus) (itself based on the code of Lorenzo Miniero and
+> Sean Bright) – ported to Asterisk 24 and libopus 1.5/1.6, and extended. Like the original it is licensed under the
+> **GNU General Public License version 2** ([LICENSE](LICENSE)). Tested with Asterisk 24.0.0 (Debian 13, x86_64)
+> and libopus 1.6.1 (built statically with DRED, deep PLC and OSCE) as well as Debian's libopus 1.5.2.
+
+The binary `codec_opus` of Sangoma/Digium contains libopus 1.2.1 (2017), does not conceal lost packets without a
+jitter buffer and sends usage statistics to stats.asterisk.org. Asterisk itself supports Opus pass-through and
+negotiates its SDP parameters (`res_format_attr_opus`); this module adds the transcoding.
+
+## What this repository contains
+
+| File | Purpose |
+|---|---|
+| `codecs/codec_opus_open_source.c` | the transcoding module (Opus <-> signed linear 8/12/16/24/48 kHz) |
+| `codecs/ex_opus.h` | a sample frame for Asterisk's translation cost calculation |
+| `tests/opus_pkts.c` | encodes PCM into Opus test streams (FEC, DTX, DRED) |
+| `tests/opus_ana.py`, `tests/opus_toc.py` | analysis of test calls (loss recovery, packet durations) |
 
 ## Features
 
@@ -78,6 +93,14 @@ Bursts of 3 lost packets every 10 (48 kbit/s, FEC + DRED for 20 % loss): with DR
 distance per second falls from 6.16 to 5.88 dB; DRED resynthesises speech, so the waveform SNR does not
 show it.
 
+### Related repositories
+
+* [asterisk-amr](https://github.com/gongsearch/asterisk-amr) and [asterisk-evs](https://github.com/gongsearch/asterisk-evs)
+  (branch `asterisk-24`): AMR, AMR-WB and 3GPP EVS.
+* [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align): re-INVITEs bridged call legs to a common
+  codec, so Asterisk does not transcode; sets the jitter buffer for Opus comfort noise when transcoding stays.
+* [asterisk-plc](https://github.com/gongsearch/asterisk-plc): packet loss concealment for G.711 and G.722.
+
 ## Installing
 
 Needs libopus 1.5 or newer for DRED and deep PLC (`libopus-dev`; older versions work without them).
@@ -135,10 +158,14 @@ Example `codecs.conf`:
 * `sip_amr_test.py` also sends RTCP receiver reports with a claimed loss (`AMR_TEST_RR_LOSS`) for
   `adaptive_fec`, and offers another `a=ptime` (`AMR_TEST_SDP_PTIME`).
 
-## Thanks go to
+## Credits and license
 
-* [Opus team](https://opus-codec.org/contact/),
-* [Lorenzo Miniero](https://github.com/meetecho/asterisk-opus) created the original code for Asterisk 11,
-* [Tzafrir Cohen](https://issues.asterisk.org/jira/browse/ASTERISK-21981) drove the pass-through support for Asterisk 13,
-* [Sean Bright](https://github.com/seanbright/asterisk-opus) ported the transcoding code over to Asterisk 13,
-* [Alexander Traud](https://github.com/traud/asterisk-opus) maintained it for Asterisk 13 to 15.
+* **Alexander Traud** maintained the open-source module for Asterisk 13 to 15
+  ([traud/asterisk-opus](https://github.com/traud/asterisk-opus)); this repository is based on that work.
+* [Lorenzo Miniero](https://github.com/meetecho/asterisk-opus) created the original code for Asterisk 11.
+* [Sean Bright](https://github.com/seanbright/asterisk-opus) ported the transcoding code to Asterisk 13.
+* [Tzafrir Cohen](https://issues.asterisk.org/jira/browse/ASTERISK-21981) drove the pass-through support for Asterisk 13.
+* The [Opus team](https://opus-codec.org/contact/) for libopus.
+
+Licensed under the GNU General Public License version 2 like the original, see [LICENSE](LICENSE). libopus is
+BSD-licensed.
