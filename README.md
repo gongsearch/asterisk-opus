@@ -39,9 +39,11 @@ Asterisk's `genericplc` can stay off.
 | Codec | Recovery and concealment |
 |---|---|
 | Opus | in-band FEC of the next packet, then Deep REDundancy (DRED, up to 1 s from later packets), then the neural deep PLC of libopus; the FEC strength follows the loss the peer reports via RTCP |
-| EVS | partial copies of channel-aware mode and redundant frames (both switched on by the reported loss), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
+| EVS | redundant frames (switched on by the reported loss; partial copies of a peer's channel-aware mode are used), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
 | AMR, AMR-WB | redundant frames (RFC 4867, switched on by the reported loss), then the concealment of the OpenCORE decoder; CMR asks the peer for a lower bit rate (against congestion) |
 | G.711, G.722 | waveform substitution in the spirit of ITU-T G.711 Appendix I, at 8 and 16 kHz |
+
+Which protection pays off at which loss was measured with ViSQOL: [measured speech quality](https://github.com/gongsearch/asterisk-hd-voice#measured-speech-quality).
 
 ## What this repository contains
 
@@ -71,7 +73,9 @@ Asterisk's `genericplc` can stay off.
   two-channel encoder and fed it mono samples). Bandwidth limited by the input rate, `max_bandwidth`,
   `max_playback_rate` and the peer's `maxplaybackrate`; bitrate by `bitrate` and the peer's
   `maxaveragebitrate`. DTX packets (1-2 bytes) are not sent.
-* **Adaptive FEC (`adaptive_fec`):** a thread looks at the channels whose write path ends in an Opus
+* **Adaptive FEC (`adaptive_fec`):** (measured with ViSQOL, 24 kbit/s wideband: FEC costs nothing at low loss – MOS
+  4.40 vs 4.44 at 0 % – and gives 4.32/4.01 instead of 4.20/3.80 at 10/20 % random loss,
+  [measurements](https://github.com/gongsearch/asterisk-hd-voice#measured-speech-quality)) a thread looks at the channels whose write path ends in an Opus
   encoder every 2 s and sets the encoder's expected packet loss from the loss the peer reports in its
   RTCP receiver reports (10 s windows, smoothed), at least `packet_loss`, at most 50 %. libopus then
   spends more or less on FEC, and on DRED when `dred_duration` is set (DRED needs about 20 % loss and
