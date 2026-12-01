@@ -1032,7 +1032,14 @@ static void tune_channel(struct ast_channel *chan, const struct opus_config *c)
 			const double pct = lost > 0 ? 100.0 * lost / sent : 0.0;
 			int perc;
 
-			opvt->loss_avg = opvt->have_stats > TUNE_WINDOW + 1 ? (opvt->loss_avg + pct) / 2 : pct;
+			/* 2026-12-01: more lost than sent is a broken receiver report (seen once from a VoLTE network:
+			 * +41279 lost in one report, then 0 %): that window is ignored */
+			if (lost > (int) sent) {
+				ast_debug(1, "Opus encoder #%d (%s): implausible RTCP report (%d lost of %u sent), ignored\n",
+					opvt->id, ast_channel_name(chan), lost, sent);
+			} else {
+				opvt->loss_avg = opvt->have_stats > TUNE_WINDOW + 1 ? (opvt->loss_avg + pct) / 2 : pct;
+			}
 			perc = MIN(50, MAX(opvt->loss_floor, (int) (opvt->loss_avg + 0.99)));
 			if (perc != opvt->packet_loss) {
 				opus_encoder_ctl(opvt->enc, OPUS_SET_PACKET_LOSS_PERC(perc));
