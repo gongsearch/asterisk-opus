@@ -1,0 +1,11 @@
+# Builds and tests Asterisk 24 with the whole set and this commit (asterisk-hd-voice/compile.sh --ci).
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  set:
+    uses: gongsearch/asterisk-hd-voice/.github/workflows/set-build.yml@main
+    with:
+      version: 24.0.0
